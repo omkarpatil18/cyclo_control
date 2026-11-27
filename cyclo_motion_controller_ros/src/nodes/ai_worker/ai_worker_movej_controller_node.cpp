@@ -17,6 +17,8 @@
 #include "cyclo_motion_controller_ros/nodes/ai_worker/ai_worker_movej_controller_node.hpp"
 
 #include <algorithm>
+#include <iterator>
+#include <cmath>
 
 namespace cyclo_motion_controller_ros
 {
@@ -49,6 +51,23 @@ AIWorkerMoveJController::AIWorkerMoveJController()
   urdf_path_ = this->declare_parameter("urdf_path", std::string(""));
   srdf_path_ = this->declare_parameter("srdf_path", std::string(""));
   joint_states_topic_ = this->declare_parameter("joint_states_topic", std::string("/joint_states"));
+  // One-armed operation: false = the right arm is unpowered. Its moveJ commands are ignored, it is
+  // modelled at its measured pose, held still in the QP and never commanded.
+  // ONE-ARMED BRANCH default is false; set true for two arms.
+  // Read-only: it is applied once at startup, so changing it on a running node must fail
+  // instead of appearing to work.
+  rcl_interfaces::msg::ParameterDescriptor enable_right_arm_desc;
+  enable_right_arm_desc.read_only = true;
+  enable_right_arm_desc.description =
+    "false = right arm unpowered: never commanded, modelled at its measured pose.";
+  enable_right_arm_ =
+    this->declare_parameter("enable_right_arm", false, enable_right_arm_desc);
+  if (!enable_right_arm_) {
+    RCLCPP_WARN(
+      this->get_logger(),
+      "enable_right_arm is false: right arm is not commanded and is modelled at its "
+      "measured pose.");
+  }
   right_traj_topic_ = this->declare_parameter(
     "right_traj_topic",
     std::string("/leader/joint_trajectory_command_broadcaster_right/raw_joint_trajectory"));
@@ -188,6 +207,25 @@ void AIWorkerMoveJController::jointStateCallback(const sensor_msgs::msg::JointSt
   }
 
   extractJointStates(msg);
+  // One-armed: the right arm's pose is taken from /joint_states, so every right-arm joint
+  // must be present and finite. A missing joint would otherwise be modelled at 0 rad unnoticed.
+  if (!enable_right_arm_) {
+    right_arm_state_ok_ = true;
+    for (const auto & joint_name : right_arm_joints_) {
+      const auto name_it = std::find(msg->name.begin(), msg->name.end(), joint_name);
+      const size_t pos_idx = static_cast<size_t>(std::distance(msg->name.begin(), name_it));
+      if (name_it == msg->name.end() || pos_idx >= msg->position.size() ||
+        !std::isfinite(msg->position[pos_idx]))
+      {
+        right_arm_state_ok_ = false;
+        RCLCPP_ERROR_THROTTLE(
+          this->get_logger(), *this->get_clock(), 2000,
+          "Right-arm joint '%s' is missing or invalid in joint states. Holding commands.",
+          joint_name.c_str());
+        break;
+      }
+    }
+  }
   last_joint_state_time_ = this->now();
   joint_state_received_ = true;
 
@@ -286,6 +324,13 @@ void AIWorkerMoveJController::rightTrajectoryCallback(
     return;
   }
 
+  if (!enable_right_arm_) {
+    RCLCPP_WARN_THROTTLE(
+      this->get_logger(), *this->get_clock(), 5000,
+      "Right moveJ ignored: enable_right_arm is false.");
+    return;
+  }
+
   const auto duration = rclcpp::Duration(msg->points.front().time_from_start).seconds();
   if (duration <= -1) {
     RCLCPP_WARN(this->get_logger(), "Right moveJ ignored: time_from_start must be > -1.");
@@ -360,6 +405,12 @@ void AIWorkerMoveJController::controlLoopCallback()
     return;
   }
 
+  // One-armed: without a valid measured right-arm pose the model would be wrong, so send
+  // nothing (the left arm holds its last command). The error is reported in jointStateCallback.
+  if (!enable_right_arm_ && !right_arm_state_ok_) {
+    return;
+  }
+
   if (jointStateTimedOut()) {
     if (!joint_state_timeout_active_) {
       joint_state_timeout_active_ = true;
@@ -371,13 +422,19 @@ void AIWorkerMoveJController::controlLoopCallback()
   }
 
   try {
-    const Eigen::VectorXd q_feedback = q_commanded_;
+    Eigen::VectorXd q_feedback = q_commanded_;
+    // One-armed: the right arm is not driven by this node, so use its measured pose; FK and
+    // collision avoidance then see the real arm wherever it is.
+    if (!enable_right_arm_) {
+      assignArmSegment(q_, right_arm_joints_, q_feedback);
+    }
     kinematics_solver_->updateState(q_feedback, qdot_);
 
     Eigen::VectorXd q_ref = q_feedback;
     Eigen::VectorXd qdot_ref = Eigen::VectorXd::Zero(q_feedback.size());
 
-    if (right_movej_target_initialized_) {
+    // One-armed: no right-arm reference; q_ref keeps the measured right-arm pose (zero velocity).
+    if (enable_right_arm_ && right_movej_target_initialized_) {
       assignArmSegment(right_movej_goal_, right_arm_joints_, q_ref);
     }
 
@@ -386,8 +443,18 @@ void AIWorkerMoveJController::controlLoopCallback()
     }
 
     const Eigen::VectorXd desired_joint_vel = qdot_ref + kp_joint_ * (q_ref - q_feedback);
-    const Eigen::VectorXd joint_weight =
+    Eigen::VectorXd joint_weight =
       Eigen::VectorXd::Ones(kinematics_solver_->getDof()) * weight_tracking_;
+    // One-armed: pin the right-arm joint velocities to zero with a dominant weight, so the QP
+    // cannot count on the unpowered arm moving (e.g. to satisfy the collision constraints).
+    if (!enable_right_arm_) {
+      for (const auto & joint_name : right_arm_joints_) {
+        const auto it = model_joint_index_map_.find(joint_name);
+        if (it != model_joint_index_map_.end() && it->second < joint_weight.size()) {
+          joint_weight[it->second] = kRightArmHoldWeight;
+        }
+      }
+    }
     const Eigen::VectorXd damping_weight =
       Eigen::VectorXd::Ones(kinematics_solver_->getDof()) * weight_damping_;
 
@@ -458,7 +525,8 @@ void AIWorkerMoveJController::publishTrajectory(const Eigen::VectorXd & q_comman
         left_gripper_position_));
   }
 
-  if (!right_arm_indices.empty()) {
+  // One-armed: never command the unpowered right arm (arm joints or gripper).
+  if (enable_right_arm_ && !right_arm_indices.empty()) {
     arm_r_pub_->publish(createTrajectoryMsgWithGripper(
       right_arm_joints_, q_command, right_arm_indices, right_gripper_joint_name_,
         right_gripper_position_));

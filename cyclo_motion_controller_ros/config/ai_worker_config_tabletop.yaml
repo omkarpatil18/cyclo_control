@@ -1,5 +1,8 @@
 ai_worker_movel_controller:
   ros__parameters:
+    # ONE-ARMED BRANCH: false = the right arm is unpowered; it is never commanded and is modelled
+    # where measured. Set true (in every controller section) to drive both arms again.
+    enable_right_arm: false
     control_frequency: 100.0
     time_step: 0.01
     trajectory_time: 0.0
@@ -34,6 +37,9 @@ ai_worker_movel_controller:
 
 ai_worker_movej_controller:
   ros__parameters:
+    # ONE-ARMED BRANCH: false = the right arm is unpowered; it is never commanded and is modelled
+    # where measured. Set true (in every controller section) to drive both arms again.
+    enable_right_arm: false
     control_frequency: 100.0
     time_step: 0.01
     trajectory_time: 0.0
@@ -57,6 +63,9 @@ ai_worker_movej_controller:
 
 ai_worker_bimanual_movel_controller:
   ros__parameters:
+    # ONE-ARMED BRANCH: false = the right arm is unpowered; it is never commanded and is modelled
+    # where measured. Set true (in every controller section) to drive both arms again.
+    enable_right_arm: false
     control_frequency: 100.0
     time_step: 0.01
     trajectory_time: 0.0
@@ -89,6 +98,9 @@ ai_worker_bimanual_movel_controller:
 
 ai_worker_bimanual_movej_controller:
   ros__parameters:
+    # ONE-ARMED BRANCH: false = the right arm is unpowered; it is never commanded and is modelled
+    # where measured. Set true (in every controller section) to drive both arms again.
+    enable_right_arm: false
     control_frequency: 100.0
     time_step: 0.01
     trajectory_time: 0.0
@@ -118,6 +130,9 @@ ai_worker_bimanual_movej_controller:
 
 vr_controller:
   ros__parameters:
+    # ONE-ARMED BRANCH: false = the right arm is unpowered; it is never commanded and is modelled
+    # where measured. Set true (in every controller section) to drive both arms again.
+    enable_right_arm: false
     control_frequency: 100.0
     time_step: 0.01
     trajectory_time: 0.0

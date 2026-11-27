@@ -153,6 +153,13 @@ private:
   bool joint_state_received_ = false;
   bool q_desired_initialized_ = false;
   bool joint_state_timeout_active_ = false;
+  // One-armed operation (see the .cpp). false = right arm unpowered (branch default);
+  // true = two arms.
+  bool enable_right_arm_ = false;
+  // One-armed: false while a right-arm joint is missing/invalid in /joint_states (commands held).
+  bool right_arm_state_ok_ = true;
+  // QP weight that pins the right-arm joint velocities to zero when it is disabled.
+  static constexpr double kRightArmHoldWeight = 1.0e4;
   bool grasp_constraint_active_ = false;
 
   rclcpp::Time last_joint_state_time_;

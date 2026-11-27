@@ -16,6 +16,7 @@
 
 #include "cyclo_motion_controller_ros/nodes/ai_worker/vr_controller_node.hpp"
 #include <algorithm>
+#include <iterator>
 #include <cmath>
 
 #include <ament_index_cpp/get_package_share_directory.hpp>
@@ -87,6 +88,24 @@ VRController::VRController()
             std::string("/leader/joint_trajectory_command_broadcaster_left/raw_joint_trajectory"));
   raw_traj_timeout_ = this->declare_parameter("raw_traj_timeout", 0.5);
   publish_gripper_ = this->declare_parameter("publish_gripper", true);
+  // One-armed operation: false = the right arm is unpowered, in any pose. It is then
+  // excluded from the startup check, held at its measured pose in the internal model, given no
+  // task, kept still in the QP, and never commanded.
+  // ONE-ARMED BRANCH default is false; set true for two arms.
+  // Read-only: it is applied once at startup, so changing it on a running node must fail
+  // instead of appearing to work.
+  rcl_interfaces::msg::ParameterDescriptor enable_right_arm_desc;
+  enable_right_arm_desc.read_only = true;
+  enable_right_arm_desc.description =
+    "false = right arm unpowered: never commanded, modelled at its measured pose.";
+  enable_right_arm_ =
+    this->declare_parameter("enable_right_arm", false, enable_right_arm_desc);
+  if (!enable_right_arm_) {
+    RCLCPP_WARN(
+      this->get_logger(),
+      "enable_right_arm is false: right arm is not commanded and is modelled at its "
+      "measured pose.");
+  }
   lift_topic_ = this->declare_parameter("lift_topic",
       std::string("/leader/joystick_controller_right/joint_trajectory"));
   lift_vel_bound_ = this->declare_parameter("lift_vel_bound", 0.0);
@@ -427,6 +446,25 @@ void VRController::jointStateCallback(const sensor_msgs::msg::JointState::Shared
     }
 
     extractJointStates(msg);
+    // One-armed: the right arm's pose is taken from /joint_states, so every right-arm joint
+    // must be present and finite. A missing joint would otherwise be modelled at 0 rad unnoticed.
+    if (!enable_right_arm_) {
+      right_arm_state_ok_ = true;
+      for (const auto & joint_name : right_arm_joints_) {
+        const auto name_it = std::find(msg->name.begin(), msg->name.end(), joint_name);
+        const size_t pos_idx = static_cast<size_t>(std::distance(msg->name.begin(), name_it));
+        if (name_it == msg->name.end() || pos_idx >= msg->position.size() ||
+          !std::isfinite(msg->position[pos_idx]))
+        {
+          right_arm_state_ok_ = false;
+          RCLCPP_ERROR_THROTTLE(
+            this->get_logger(), *this->get_clock(), 2000,
+            "Right-arm joint '%s' is missing or invalid in joint states. Holding commands.",
+            joint_name.c_str());
+          break;
+        }
+      }
+    }
     last_joint_state_time_ = this->now();
     joint_state_received_ = true;
     joint_state_timeout_active_ = false;
@@ -533,6 +571,12 @@ void VRController::controlLoopCallback()
     return;
   }
 
+  // One-armed: without a valid measured right-arm pose the model would be wrong, so send
+  // nothing (the left arm holds its last command). The error is reported in jointStateCallback.
+  if (!enable_right_arm_ && !right_arm_state_ok_) {
+    return;
+  }
+
   if (jointStateTimedOut()) {
     if (!joint_state_timeout_active_) {
       joint_state_timeout_active_ = true;
@@ -580,12 +624,13 @@ void VRController::controlLoopCallback()
         // Only perform the goal-vs-current mismatch check during startup (before enabling control).
   if (!control_enabled_) {
     syncCommandStateToFeedback();
-    if (!r_goal_pose_received_ || !l_goal_pose_received_) {
+    if ((enable_right_arm_ && !r_goal_pose_received_) || !l_goal_pose_received_) {
       if (debug_count++ % 100 == 0) {
         RCLCPP_WARN_THROTTLE(
                         this->get_logger(), *this->get_clock(), 2000,
                         "Waiting for goal poses: right=%s left=%s",
-                        r_goal_pose_received_ ? "OK" : "MISSING",
+                        !enable_right_arm_ ? "DISABLED" :
+                        (r_goal_pose_received_ ? "OK" : "MISSING"),
                         l_goal_pose_received_ ? "OK" : "MISSING");
       }
       return;
@@ -604,12 +649,16 @@ void VRController::controlLoopCallback()
 
     double r_pos_err = 0.0, r_ori_err = 0.0;
     double l_pos_err = 0.0, l_ori_err = 0.0;
-    pose_error(r_gripper_pose_meas, r_goal_pose_, r_pos_err, r_ori_err);
+    // One-armed: there is no right-arm reference, so its error stays 0 in the messages below.
+    if (enable_right_arm_) {
+      pose_error(r_gripper_pose_meas, r_goal_pose_, r_pos_err, r_ori_err);
+    }
     pose_error(l_gripper_pose_meas, l_goal_pose_, l_pos_err, l_ori_err);
 
-    const bool r_ok =
-      (r_pos_err <= startup_ref_pos_threshold_) &&
-      (r_ori_err <= startup_ref_ori_threshold_deg_);
+    // A disabled right arm has no reference to match, so it never blocks arming.
+    const bool r_ok = !enable_right_arm_ ||
+      ((r_pos_err <= startup_ref_pos_threshold_) &&
+      (r_ori_err <= startup_ref_ori_threshold_deg_));
     const bool l_ok =
       (l_pos_err <= startup_ref_pos_threshold_) &&
       (l_ori_err <= startup_ref_ori_threshold_deg_);
@@ -685,6 +734,17 @@ void VRController::controlLoopCallback()
       q_feedback[lift_joint_index_] = q_[lift_joint_index_];
     }
 
+    // One-armed: the right arm is not driven by this node, so its commanded state would drift
+    // away from reality. Use the measured pose so FK and collision avoidance see the real arm.
+    if (!enable_right_arm_) {
+      for (const auto & joint_name : right_arm_joints_) {
+        const auto it = model_joint_index_map_.find(joint_name);
+        if (it != model_joint_index_map_.end() && it->second < q_feedback.size()) {
+          q_feedback[it->second] = q_[it->second];
+        }
+      }
+    }
+
             // Control loop is executing - update kinematics solver with feedback state
     kinematics_solver_->updateState(q_feedback, qdot_);
 
@@ -700,6 +760,11 @@ void VRController::controlLoopCallback()
       l_goal_pose_ = left_gripper_pose_;
     }
     if (!r_elbow_pose_received_) {
+      r_elbow_pose_ = right_elbow_pose;
+    }
+    // One-armed: ignore any right-arm reference; the goal is wherever the arm already is.
+    if (!enable_right_arm_) {
+      r_goal_pose_ = right_gripper_pose_;
       r_elbow_pose_ = right_elbow_pose;
     }
     if (!l_elbow_pose_received_) {
@@ -752,6 +817,9 @@ void VRController::controlLoopCallback()
     weight_right.tail(3).setConstant(weight_orientation_);
     weight_left.head(3).setConstant(weight_position_);
     weight_left.tail(3).setConstant(weight_orientation_);
+    if (!enable_right_arm_) {
+      weight_right.setZero();
+    }
     weights[r_gripper_name_] = weight_right;
     weights[l_gripper_name_] = weight_left;
     cyclo_motion_controller::common::Vector6d weight_right_elbow =
@@ -760,6 +828,9 @@ void VRController::controlLoopCallback()
       cyclo_motion_controller::common::Vector6d::Zero();
     weight_right_elbow.head(3).setConstant(weight_elbow_position_);
     weight_left_elbow.head(3).setConstant(weight_elbow_position_);
+    if (!enable_right_arm_) {
+      weight_right_elbow.setZero();
+    }
     weights[r_elbow_name_] = weight_right_elbow;
     weights[l_elbow_name_] = weight_left_elbow;
 
@@ -770,7 +841,7 @@ void VRController::controlLoopCallback()
     qp_controller_->setDesiredTaskVel(desired_task_velocities);
 
     // Joint-space posture bias (weighted redundancy resolution); ramps with slow-start.
-    if (!posture_indices_.empty()) {
+    if (!posture_indices_.empty() || !enable_right_arm_) {
       const int dof = kinematics_solver_->getDof();
       Eigen::VectorXd w_posture = Eigen::VectorXd::Zero(dof);
       Eigen::VectorXd qdot_posture = Eigen::VectorXd::Zero(dof);
@@ -779,6 +850,17 @@ void VRController::controlLoopCallback()
         w_posture[idx] = posture_weights_[k];
         qdot_posture[idx] =
           kp_posture_ * (posture_positions_[k] - q_feedback[idx]) * slow_start_scale;
+      }
+      // One-armed: pin every right-arm joint velocity to zero with a dominant weight, so the QP
+      // cannot count on the unpowered arm moving (e.g. to satisfy the collision constraints).
+      if (!enable_right_arm_) {
+        for (const auto & joint_name : right_arm_joints_) {
+          const auto it = model_joint_index_map_.find(joint_name);
+          if (it != model_joint_index_map_.end() && it->second < dof) {
+            w_posture[it->second] = kRightArmHoldWeight;
+            qdot_posture[it->second] = 0.0;
+          }
+        }
       }
       qp_controller_->setJointPostureTask(w_posture, qdot_posture);
     } else {
@@ -893,7 +975,8 @@ void VRController::publishTrajectory(const Eigen::VectorXd & q_desired)
     }
 
             // Publish right arm trajectory (+ gripper pass-through from the raw leader stream)
-    if (!right_arm_indices.empty()) {
+    // One-armed: never command the unpowered right arm (arm joints or gripper).
+    if (enable_right_arm_ && !right_arm_indices.empty()) {
       auto traj_right = createArmTrajectoryMsg(
                     right_arm_joints_, q_desired, right_arm_indices);
       appendGripperIfFresh(

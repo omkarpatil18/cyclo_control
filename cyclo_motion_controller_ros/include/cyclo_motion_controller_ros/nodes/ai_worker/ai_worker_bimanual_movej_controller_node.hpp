@@ -147,6 +147,13 @@ private:
   bool right_movej_target_initialized_;
   bool left_movej_target_initialized_;
   bool joint_state_timeout_active_ = false;
+  // One-armed operation (see the .cpp). false = right arm unpowered (branch default);
+  // true = two arms.
+  bool enable_right_arm_ = false;
+  // One-armed: false while a right-arm joint is missing/invalid in /joint_states (commands held).
+  bool right_arm_state_ok_ = true;
+  // QP weight that pins the right-arm joint velocities to zero when it is disabled.
+  static constexpr double kRightArmHoldWeight = 1.0e4;
   bool grasp_constraint_active_ = false;
   bool manual_grasp_latch_ = false;
   bool right_gripper_command_received_ = false;

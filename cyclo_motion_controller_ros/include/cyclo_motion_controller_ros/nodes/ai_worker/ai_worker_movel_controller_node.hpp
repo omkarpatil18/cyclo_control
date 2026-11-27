@@ -113,6 +113,13 @@ private:
   bool right_movel_trajectory_active_;
   bool left_movel_trajectory_active_;
   bool joint_state_timeout_active_ = false;
+  // One-armed operation (see the .cpp). false = right arm unpowered (branch default);
+  // true = two arms.
+  bool enable_right_arm_ = false;
+  // One-armed: false while a right-arm joint is missing/invalid in /joint_states (commands held).
+  bool right_arm_state_ok_ = true;
+  // Damping weight that pins the right-arm joint velocities to zero when it is disabled.
+  static constexpr double kRightArmHoldWeight = 1.0e4;
 
   rclcpp::Time right_motion_start_time_;
   rclcpp::Time left_motion_start_time_;

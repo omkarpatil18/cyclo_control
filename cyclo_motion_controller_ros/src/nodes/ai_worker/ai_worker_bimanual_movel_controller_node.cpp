@@ -17,6 +17,8 @@
 #include "cyclo_motion_controller_ros/nodes/ai_worker/ai_worker_bimanual_movel_controller_node.hpp"
 
 #include <algorithm>
+#include <iterator>
+#include <cmath>
 
 namespace cyclo_motion_controller_ros
 {
@@ -48,6 +50,23 @@ AIWorkerBimanualMoveLControllerNode::AIWorkerBimanualMoveLControllerNode()
   urdf_path_ = this->declare_parameter("urdf_path", std::string(""));
   srdf_path_ = this->declare_parameter("srdf_path", std::string(""));
   joint_states_topic_ = this->declare_parameter("joint_states_topic", std::string("/joint_states"));
+  // One-armed operation: false = the right arm is unpowered. Its commands are ignored, it is
+  // modelled at its measured pose, held still in the QP and never commanded, and the two-hand
+  // grasp constraint cannot be enabled. ONE-ARMED BRANCH default is false; set true for two arms.
+  // Read-only: it is applied once at startup, so changing it on a running node must fail
+  // instead of appearing to work.
+  rcl_interfaces::msg::ParameterDescriptor enable_right_arm_desc;
+  enable_right_arm_desc.read_only = true;
+  enable_right_arm_desc.description =
+    "false = right arm unpowered: never commanded, modelled at its measured pose.";
+  enable_right_arm_ =
+    this->declare_parameter("enable_right_arm", false, enable_right_arm_desc);
+  if (!enable_right_arm_) {
+    RCLCPP_WARN(
+      this->get_logger(),
+      "enable_right_arm is false: right arm is not commanded and is modelled at its "
+      "measured pose.");
+  }
   right_movel_topic_ = this->declare_parameter("right_movel_topic", std::string("/r_goal_move"));
   left_movel_topic_ = this->declare_parameter("left_movel_topic", std::string("/l_goal_move"));
   virtual_object_movel_topic_ = this->declare_parameter(
@@ -218,6 +237,25 @@ void AIWorkerBimanualMoveLControllerNode::jointStateCallback(
   }
 
   extractJointStates(msg);
+  // One-armed: the right arm's pose is taken from /joint_states, so every right-arm joint
+  // must be present and finite. A missing joint would otherwise be modelled at 0 rad unnoticed.
+  if (!enable_right_arm_) {
+    right_arm_state_ok_ = true;
+    for (const auto & joint_name : right_arm_joints_) {
+      const auto name_it = std::find(msg->name.begin(), msg->name.end(), joint_name);
+      const size_t pos_idx = static_cast<size_t>(std::distance(msg->name.begin(), name_it));
+      if (name_it == msg->name.end() || pos_idx >= msg->position.size() ||
+        !std::isfinite(msg->position[pos_idx]))
+      {
+        right_arm_state_ok_ = false;
+        RCLCPP_ERROR_THROTTLE(
+          this->get_logger(), *this->get_clock(), 2000,
+          "Right-arm joint '%s' is missing or invalid in joint states. Holding commands.",
+          joint_name.c_str());
+        break;
+      }
+    }
+  }
   last_joint_state_time_ = this->now();
   joint_state_received_ = true;
 
@@ -243,6 +281,12 @@ void AIWorkerBimanualMoveLControllerNode::rightMoveLCallback(
   const robotis_interfaces::msg::MoveL::SharedPtr msg)
 {
   if (!msg || !joint_state_received_ || jointStateTimedOut() || !q_desired_initialized_) {
+    return;
+  }
+  if (!enable_right_arm_) {
+    RCLCPP_WARN_THROTTLE(
+      this->get_logger(), *this->get_clock(), 5000,
+      "Right moveL ignored: enable_right_arm is false.");
     return;
   }
 
@@ -285,6 +329,13 @@ void AIWorkerBimanualMoveLControllerNode::virtualObjectMoveLCallback(
   if (!msg || !joint_state_received_ || jointStateTimedOut() || !q_desired_initialized_) {
     return;
   }
+  // One-armed: a virtual (two-hand held) object cannot be moved with one arm.
+  if (!enable_right_arm_) {
+    RCLCPP_WARN_THROTTLE(
+      this->get_logger(), *this->get_clock(), 5000,
+      "Virtual object moveL ignored: enable_right_arm is false.");
+    return;
+  }
 
   Eigen::VectorXd q_feedback = q_desired_;
   if (lift_joint_index_ >= 0 && lift_joint_index_ < q_feedback.size()) {
@@ -305,6 +356,11 @@ void AIWorkerBimanualMoveLControllerNode::graspCaptureCallback(
   const std_msgs::msg::Bool::SharedPtr msg)
 {
   if (!msg) {
+    return;
+  }
+  // One-armed: grasp capture / release is a two-hand feature; ignore it completely so a
+  // release message cannot reset the left arm's goal.
+  if (!enable_right_arm_) {
     return;
   }
 
@@ -390,6 +446,13 @@ void AIWorkerBimanualMoveLControllerNode::captureCurrentGraspConstraint()
   if (!joint_state_received_) {
     return;
   }
+  // One-armed: a rigid two-hand grasp needs both arms powered.
+  if (!enable_right_arm_) {
+    RCLCPP_WARN_THROTTLE(
+      this->get_logger(), *this->get_clock(), 5000,
+      "Grasp constraint not captured: enable_right_arm is false.");
+    return;
+  }
   const Eigen::VectorXd q_feedback = q_desired_initialized_ ? q_desired_ : q_;
   kinematics_solver_->updateState(q_feedback, qdot_);
   const Eigen::Affine3d right_pose = kinematics_solver_->getPose(r_gripper_name_);
@@ -415,6 +478,12 @@ void AIWorkerBimanualMoveLControllerNode::controlLoopCallback()
       "Bimanual MoveL control loop waiting for joint states...");
     return;
   }
+  // One-armed: without a valid measured right-arm pose the model would be wrong, so send
+  // nothing (the left arm holds its last command). The error is reported in jointStateCallback.
+  if (!enable_right_arm_ && !right_arm_state_ok_) {
+    return;
+  }
+
   if (jointStateTimedOut()) {
     if (!joint_state_timeout_active_) {
       joint_state_timeout_active_ = true;
@@ -432,6 +501,11 @@ void AIWorkerBimanualMoveLControllerNode::controlLoopCallback()
     Eigen::VectorXd q_feedback = q_desired_;
     if (lift_joint_index_ >= 0 && lift_joint_index_ < q_feedback.size()) {
       q_feedback[lift_joint_index_] = q_[lift_joint_index_];
+    }
+    // One-armed: the right arm is not driven by this node, so use its measured pose; FK and
+    // collision avoidance then see the real arm wherever it is.
+    if (!enable_right_arm_) {
+      syncArmStateToFeedback(right_arm_joints_, q_feedback);
     }
     kinematics_solver_->updateState(q_feedback, qdot_);
     right_gripper_pose_ = kinematics_solver_->getPose(r_gripper_name_);
@@ -556,6 +630,10 @@ void AIWorkerBimanualMoveLControllerNode::controlLoopCallback()
       computeDesiredVelocity(
       left_gripper_pose_, constrained_left_goal,
       left_feedforward_linear, left_feedforward_angular);
+    // One-armed: the right arm has no task (zero desired velocity, zero weight below).
+    if (!enable_right_arm_) {
+      desired_task_velocities[r_gripper_name_].setZero();
+    }
 
     std::map<std::string, cyclo_motion_controller::common::Vector6d> weights;
     cyclo_motion_controller::common::Vector6d right_weight =
@@ -566,6 +644,9 @@ void AIWorkerBimanualMoveLControllerNode::controlLoopCallback()
     right_weight.tail<3>().setConstant(weight_orientation_);
     left_weight.head<3>().setConstant(weight_position_);
     left_weight.tail<3>().setConstant(weight_orientation_);
+    if (!enable_right_arm_) {
+      right_weight.setZero();
+    }
     weights[r_gripper_name_] = right_weight;
     weights[l_gripper_name_] = left_weight;
 
@@ -579,8 +660,18 @@ void AIWorkerBimanualMoveLControllerNode::controlLoopCallback()
       qp_controller_->setRigidGraspPoseConstraint(false, Eigen::Affine3d::Identity());
     }
 
-    const Eigen::VectorXd damping =
+    Eigen::VectorXd damping =
       Eigen::VectorXd::Ones(kinematics_solver_->getDof()) * weight_damping_;
+    // One-armed: pin the right-arm joint velocities to zero with a dominant damping weight, so
+    // the QP cannot count on the unpowered arm moving (e.g. to satisfy the collision constraints).
+    if (!enable_right_arm_) {
+      for (const auto & joint_name : right_arm_joints_) {
+        const auto it = model_joint_index_map_.find(joint_name);
+        if (it != model_joint_index_map_.end() && it->second < damping.size()) {
+          damping[it->second] = kRightArmHoldWeight;
+        }
+      }
+    }
     qp_controller_->setWeight(weights, damping);
     qp_controller_->setDesiredTaskVel(desired_task_velocities);
 
@@ -656,7 +747,8 @@ void AIWorkerBimanualMoveLControllerNode::publishTrajectory(const Eigen::VectorX
   if (!left_arm_indices.empty()) {
     arm_l_pub_->publish(createArmTrajectoryMsg(left_arm_joints_, q_desired, left_arm_indices));
   }
-  if (!right_arm_indices.empty()) {
+  // One-armed: never command the unpowered right arm.
+  if (enable_right_arm_ && !right_arm_indices.empty()) {
     arm_r_pub_->publish(createArmTrajectoryMsg(right_arm_joints_, q_desired, right_arm_indices));
   }
   if (lift_joint_index_ >= 0 && !lift_joint_.empty() && lift_vel_bound_ != 0.0 &&

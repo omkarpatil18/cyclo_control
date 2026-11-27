@@ -88,6 +88,12 @@ private:
   std::string left_raw_traj_topic_;
   double raw_traj_timeout_;
   bool publish_gripper_ = true;
+  // One-armed operation (see vr_controller_node.cpp). false = right arm unpowered (branch default).
+  bool enable_right_arm_ = false;
+  // One-armed: false while a right-arm joint is missing/invalid in /joint_states (commands held).
+  bool right_arm_state_ok_ = true;
+  // Posture-task weight that pins the right-arm joint velocities to zero when it is disabled.
+  static constexpr double kRightArmHoldWeight = 1.0e4;
   std::string lift_topic_;
   double lift_vel_bound_;
   std::string r_gripper_pose_topic_;
@@ -142,9 +148,9 @@ private:
         // Task-space state
   Eigen::Affine3d right_gripper_pose_;
   Eigen::Affine3d left_gripper_pose_;
-  Eigen::Affine3d r_goal_pose_;
-  Eigen::Affine3d l_goal_pose_;
-  Eigen::Affine3d r_elbow_pose_;
+  Eigen::Affine3d r_goal_pose_ = Eigen::Affine3d::Identity();
+  Eigen::Affine3d l_goal_pose_ = Eigen::Affine3d::Identity();
+  Eigen::Affine3d r_elbow_pose_ = Eigen::Affine3d::Identity();
   Eigen::Affine3d l_elbow_pose_;
 
   bool r_goal_pose_received_;
